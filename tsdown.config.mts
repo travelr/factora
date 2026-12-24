@@ -14,7 +14,7 @@ export default defineConfig({
   sourcemap: true,
   minify: true,
   dts: {
-    oxc: true,
+    oxc: {},
   },
   env: {
     NODE_ENV: 'production',

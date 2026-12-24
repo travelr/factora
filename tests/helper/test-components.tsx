@@ -32,6 +32,8 @@ export const DataConsumer = ({
  * A specialized consumer component for testing rendering behavior.
  * It tracks render counts and includes interactive elements.
  */
+/* oxlint-disable react/refs */
+// The render counter is this probe's observable output, so it is mutated during render on purpose.
 export const RenderTracker = ({
   useApiQuery,
   params = {},
@@ -55,3 +57,4 @@ export const RenderTracker = ({
     </div>
   );
 };
+/* oxlint-enable react/refs */

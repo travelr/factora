@@ -1,5 +1,5 @@
 // tests/vitest.setup.ts
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
 import { afterEach, beforeEach, vi } from 'vitest';
 /**
