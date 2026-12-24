@@ -325,8 +325,11 @@ graph TD
 ```
 
 - **Standardization:** All errors are processed by the **injected `errorMapper`**, which classifies them and returns a standardized `ApiError` object. `Sources: src/core/store-engine.ts, src/adapter/axios.ts`
+- **Timeouts:** An expired `requestTimeoutMs` raises an error named `TimeoutError`, which `axiosErrorMapper` marks retryable. `Sources: src/core/store-engine.ts, src/adapter/axios.ts`
+- **Self-Cancelled Requests:** If the fetcher cancels a request that was not superseded or cleared, the query settles with that error. `Sources: src/core/store-engine.ts`
+- **Shared Failures:** A component mounting on a failed query that another mounted component already uses shows the existing error instead of restarting the request. Call `refetch()` to retry. `Sources: src/react/create-query-hook.ts`
 - **Abort-Aware Delays:** As shown in step `I`, the retry delay is abort-aware. It's wrapped in a `Promise` that will `reject` if the request's `AbortSignal` is fired, correctly terminating the retry cycle. `Sources: src/core/store-engine.ts`
-- **Server-Driven Retries:** The retry logic correctly prioritizes a valid server-provided `retryAfter` value over the client-side exponential backoff. `Sources: src/core/store-engine.ts, src/adapter/axios.ts`
+- **Server-Driven Retries:** The retry logic correctly prioritizes a valid server-provided `retryAfter` value over the client-side exponential backoff. A requested wait longer than 60 seconds is not slept through: the query settles with the error so it can be refetched or collected. `Sources: src/core/store-engine.ts, src/adapter/axios.ts`
 
 ---
 
@@ -380,11 +383,21 @@ This design gives developers explicit control over the cache's lifecycle. The `u
 
 The following strategies are recommended for managing the cache manually:
 
-| Strategy         | Action                                                             | Pro                             | Con                                                | When to Use It                                                                   |
-| :--------------- | :----------------------------------------------------------------- | :------------------------------ | :------------------------------------------------- | :------------------------------------------------------------------------------- |
-| **Aggressive**   | Call `clear()` on unmount of a detail view.                        | Keeps memory usage low.         | Slower UI if user toggles back (requires refetch). | Ideal for "drill-down" UIs or when data payloads are very large.                 |
-| **Conservative** | Do NOT call `clear()` on unmount.                                  | Instantaneous UI for toggling.  | Higher memory usage.                               | Ideal for "tab-switching" UIs where users frequently reuse a small set of views. |
-| **Global**       | Call `clearAll()` or `clearAllApiStores()` on major state changes. | Predictable, wholesale cleanup. | Less granular.                                     | Essential for logout or switching user profiles/workspaces.                      |
+| Strategy         | Action                                                             | Pro                             | Con                                                | When to Use It                                                                               |
+| :--------------- | :----------------------------------------------------------------- | :------------------------------ | :------------------------------------------------- | :------------------------------------------------------------------------------------------- |
+| **Aggressive**   | Call `clear()` on unmount of a detail view.                        | Keeps memory usage low.         | Slower UI if user toggles back (requires refetch). | Ideal for "drill-down" UIs or when data payloads are very large.                             |
+| **Conservative** | Do NOT call `clear()` on unmount.                                  | Instantaneous UI for toggling.  | Higher memory usage.                               | Ideal for "tab-switching" UIs where users frequently reuse a small set of views.             |
+| **Global**       | Call `clearAll()` or `clearAllApiStores()` on major state changes. | Predictable, wholesale cleanup. | Less granular.                                     | Essential for logout or switching user profiles; coordinate workspace parameters explicitly. |
+
+#### Reloading Mounted Queries After a Clear
+
+Clearing leaves mounted components idle and stops their polling, which is what a logout needs. `refetchActive` is safe only when the request descriptors captured by mounted queries remain valid after the context change. Do not use it to switch parameterized workspaces: detach the old workspace consumers, clear without refetching, and mount queries with the new `workspaceId` instead. For context changes where descriptors remain valid, mounted queries can reload and resume polling:
+
+```typescript
+clearAllApiStores({ refetchActive: true });
+```
+
+`Sources: src/core/store-engine.ts, src/core/api-store-registry.ts`
 
 #### Global vs. Local Clearing
 
@@ -425,7 +438,7 @@ end
 ```
 
 1. **Global Garbage Collector (`api-store-gc.ts`):** A compatibility facade over the runtime scheduler. It runs a bounded `setInterval` sweep and delegates to registered store handles. `Sources: src/core/api-store-gc.ts, src/core/runtime.ts`
-2. **Per-store subscriptions (`subscription-registry.ts`):** Each store owns its subscription manager, so stores with identical endpoints cannot share subscriber state. The GC will **never** evict a query key that still has an active subscriber in that store. `Sources: src/utils/subscription-registry.ts, src/core/store-engine.ts`
+2. **Per-store subscriptions (`subscription-registry.ts`):** Each store owns its subscription manager, so stores with identical endpoints cannot share subscriber state. The GC will **never** evict a query key that still has an active subscriber in that store, and `gcGracePeriod` is measured from the later of the last settled request and the last unsubscribe. `Sources: src/utils/subscription-registry.ts, src/core/store-engine.ts`
 3. **Store cleanup logic (`store-engine.ts`):** The engine atomically identifies stale, unused queries, captures their resources, removes them, and then performs best-effort abort/timer cleanup. `Sources: src/core/store-engine.ts`
 
 #### Preventing Race Conditions in Garbage Collection
@@ -480,7 +493,7 @@ The three freshness settings have distinct responsibilities:
 | `refetchIntervalMinutes` | The store schedules polling fetches at the configured interval.                                                            |
 | `revalidateAfterMs`      | Enables a query for a host-invoked revalidation once its age is **strictly greater than** the threshold. It does not poll. |
 
-When invoked, `revalidateAgedQueries()` force-fetches eligible successful cached queries even if their `cacheTTL` is still fresh. Queries that are already in flight or in an error state are skipped. Omit `revalidateAfterMs` (or pass a non-positive value) to disable the feature; existing stores therefore retain their previous behavior without migration.
+When invoked, `revalidateAgedQueries()` force-fetches eligible successful cached queries even if their `cacheTTL` is still fresh. Queries that are already in flight, in an error state, or not used by a mounted component are skipped; `refetchAllStaleQueries()` applies the same rule. Omit `revalidateAfterMs` (or pass a non-positive value) to disable the feature; existing stores therefore retain their previous behavior without migration.
 
 ### `clearAll()` vs. `clearAllApiStores()`
 

@@ -214,14 +214,14 @@ import { usePostStore, useUserStore } from '../stores/blog-stores';
 
 function AuthorDetails({ userId }: { userId: number }) {
   // Only one netowrk request per userId, even if called multiple times (within TTL)
-  const { data: author, isLoading } = useUserStore({ userId });
-  if (isLoading) return <p>Loading author...</p>;
+  const { data: author, loading } = useUserStore({ userId });
+  if (loading) return <p>Loading author...</p>;
   return <p>By: {author?.name ?? 'Unknown'}</p>;
 }
 
 function PostDetails({ postId }: { postId: string }) {
   // Fetch the post
-  const { data: post, isLoading: isPostLoading } = usePostStore({ postId });
+  const { data: post, loading: isPostLoading } = usePostStore({ postId });
 
   if (isPostLoading) return <div>Loading post...</div>;
   if (!post) return <div>Post not found.</div>;
@@ -279,7 +279,7 @@ function App() {
 | `refetchIntervalMinutes` | Store-managed polling                            | The store schedules periodic refetches.                           |
 | `revalidateAfterMs`      | Eligibility for a host-triggered freshness check | Nothing runs by itself; the host calls `revalidateAgedQueries()`. |
 
-`revalidateAfterMs` is opt-in. A successful cached query is revalidated only when its age is **strictly greater than** the configured value. Revalidation uses a force fetch, so it still refreshes an eligible query even if its `cacheTTL` is longer. It never schedules a timer or listens for browser events.
+`revalidateAfterMs` is opt-in. A successful cached query is revalidated only when its age is **strictly greater than** the configured value and a mounted component uses it. Revalidation uses a force fetch, so it still refreshes an eligible query even if its `cacheTTL` is longer. It never schedules a timer or listens for browser events.
 
 Invoke it from the lifecycle mechanism your host already owns, such as an application reconnect or foreground callback:
 
@@ -305,12 +305,13 @@ This is ideal for projects that use the native `fetch` API or a different loggin
 ```typescript
 // src/api/api-factory-setup.ts
 import { createApiFactoryPure } from 'factora/pure';
-import type { FactoraLogger } from 'factora/pure';
+import type { ErrorMapper, FactoraLogger } from 'factora/pure';
 import pino from 'pino';
 
 // 1. Create your custom logger adapter
 const pinoLogger = pino();
 const pinoAdapter: FactoraLogger = {
+  trace: (...args) => pinoLogger.trace(args),
   info: (...args) => pinoLogger.info(args),
   warn: (...args) => pinoLogger.warn(args),
   error: (...args) => pinoLogger.error(args),
@@ -320,7 +321,8 @@ const pinoAdapter: FactoraLogger = {
 };
 
 // 2. Create your custom error mapper for `fetch`
-const myErrorMapper = async (error: unknown, context) => {
+// It must be synchronous: the engine reads the returned ApiError immediately.
+const myErrorMapper: ErrorMapper = (error, context) => {
   const message = error instanceof Error ? error.message : 'Fetch error';
   return { message, retryable: false, context };
 };
