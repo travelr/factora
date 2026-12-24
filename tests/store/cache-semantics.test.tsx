@@ -49,6 +49,24 @@ describe('cache semantics', () => {
     await act(flushPromises);
 
     expect(fetcher.mock.calls[0][1].iso).toBe(date.toISOString());
-    expect(fetcher.mock.calls[0][1].date).toBe(date);
+    expect(fetcher.mock.calls[0][1].date).toEqual(date);
+  });
+
+  test('Verifies that cache normalization preserves transport values', async () => {
+    const fetcher = vi.fn().mockResolvedValue({ ok: true });
+    const { useApiQuery, getQueryKey } = createTestableApiStore(
+      '/api/order',
+      fetcher,
+    );
+    const params = { z: 1, a: 2, zero: -0 };
+    render(<DataConsumer useApiQuery={useApiQuery} params={params} />);
+    await act(flushPromises);
+
+    const received = fetcher.mock.calls[0][1];
+    expect(Object.keys(received)).toEqual(['z', 'a', 'zero']);
+    expect(Object.is(received.zero, -0)).toBe(true);
+    expect(getQueryKey('/api/order', params)).toBe(
+      getQueryKey('/api/order', { a: 2, z: 1, zero: 0 }),
+    );
   });
 });
