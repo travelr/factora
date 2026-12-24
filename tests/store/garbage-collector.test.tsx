@@ -170,13 +170,9 @@ describe('API store GC + subscription registry', () => {
     expect(stateAfterGC.queries[key].lastFetchTimestamp).toBeNaN();
   });
 
-  /**
-   * Ensures that queries with an active refetchInterval are treated like background
-   * services and are never garbage collected, even with no active subscribers.
-   */
   test('Verifies that a pending poll does not fetch after the final unmount', async () => {
     const mockFetch = vi.fn(async () => ({ data: 'polling data' }));
-    const { useApiQuery, clearStaleQueries } = createTestableApiStore(
+    const { useApiQuery } = createTestableApiStore(
       '/api/v1/polling',
       mockFetch,
       { gcGracePeriod: 50, refetchIntervalMinutes: 0.002 }, // 120ms
@@ -189,15 +185,8 @@ describe('API store GC + subscription registry', () => {
     await act(flushPromises);
     unmount();
 
-    // 2. Make the data stale.
-    await advanceTimersWithFlush(60);
-
-    // 3. Run a GC sweep.
-    act(() => clearStaleQueries());
-
     // ASSERT
     // The pending callback rechecks subscriber state and must not fetch.
-    expect(mockFetch).toHaveBeenCalledTimes(1); // No new fetch from GC.
     await advanceTimersWithFlush(150); // Let the 120ms poll timer fire.
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
@@ -561,5 +550,25 @@ describe('API store GC + subscription registry', () => {
     // 6. Assert
     // The store is still waiting for the second timer
     expect(_test_getGcRegistrySize()).toBe(1);
+  });
+
+  test('Verifies the GC grace period starts when the last subscriber leaves', async () => {
+    const { useApiQuery, clearStaleQueries, getStoreState } =
+      createTestableApiStore(
+        '/api/grace',
+        vi.fn().mockResolvedValue({ ok: true }),
+        { gcGracePeriod: 1_000 },
+      );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+    await advanceTimersWithFlush(5_000);
+    cleanup();
+
+    clearStaleQueries();
+    expect(getStoreState().queryCount).toBe(1);
+
+    await advanceTimersWithFlush(1_001);
+    clearStaleQueries();
+    expect(getStoreState().queryCount).toBe(0);
   });
 });

@@ -1,14 +1,17 @@
+import { axiosErrorMapper } from '@adapter/axios';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DataConsumer } from '@test-helper/test-components';
 import {
+  clickRefetch,
   _test_clearGcRegistry,
   createTestableApiStore,
 } from '@test-helper/test-helpers';
 import {
   flushPromises,
   advanceTimersWithFlush,
+  neverSettles,
 } from '@test-helper/async-helpers';
 import { createRetryableError } from '@test-helper/error-generators';
 
@@ -400,4 +403,107 @@ describe('API store race conditions and concurrency', () => {
     // 4. Assert on Promise Outcome: It SHOULD reject.
     await expect(promiseA).rejects.toThrow('Aborted');
   });
+
+  test('Verifies a superseded native fetch abort is not logged as an error', async () => {
+    const fetcher = vi.fn(
+      (_endpoint, _params, signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError')),
+          );
+        }),
+    );
+    const { useApiQuery, logger } = createTestableApiStore(
+      '/api/superseded',
+      fetcher,
+      {},
+      { dependencyOverrides: { errorMapper: axiosErrorMapper } },
+    );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+    await clickRefetch();
+    await act(flushPromises);
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  test('Verifies a replacement cleared during abort rejects its promise', async () => {
+    const request = { endpoint: '/api/cleared-replacement', params: {} };
+    let clearCurrentQuery = (_key: string): void => undefined;
+    let key = '';
+    const fetcher = vi.fn((_endpoint, _params, signal?: AbortSignal) => {
+      signal?.addEventListener('abort', () => clearCurrentQuery(key));
+      return neverSettles();
+    });
+    const store = createTestableApiStore(request.endpoint, fetcher);
+    clearCurrentQuery = store.clearQueryState;
+    key = store.getQueryKey(request.endpoint, request.params);
+
+    const first = store.getStoreState().triggerFetch(key, false, request);
+    void first.catch(() => undefined);
+    const replacement = store.getStoreState().triggerFetch(key, true, request);
+
+    await expect(replacement).rejects.toMatchObject({ name: 'AbortError' });
+    expect(store.getStoreState().queryCount).toBe(0);
+  });
+
+  test('Verifies clearing settles a transport that ignores abort without DOMException', async () => {
+    const request = { endpoint: '/api/ignored-abort', params: {} };
+    const store = createTestableApiStore(request.endpoint, () =>
+      neverSettles(),
+    );
+    const key = store.getQueryKey(request.endpoint, request.params);
+    const pending = store.getStoreState().triggerFetch(key, false, request);
+
+    vi.stubGlobal('DOMException', undefined);
+    try {
+      store.clearAllQueryStates();
+
+      await expect(pending).rejects.toMatchObject({
+        originalError: expect.objectContaining({ name: 'AbortError' }),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each(['clearQueryState', 'clearAllQueryStates', 'forced refetch'])(
+    'Verifies a re-entrant refetch during %s leaves no orphaned transport',
+    async (operation) => {
+      const signals: AbortSignal[] = [];
+      const request = { endpoint: '/api/reentrant', params: {} };
+      const fetcher = vi.fn(
+        (_endpoint: string, _params: unknown, signal?: AbortSignal) => {
+          if (!signal) throw new Error('Expected an abort signal');
+          signals.push(signal);
+          if (signals.length === 1) {
+            signal.addEventListener('abort', () => refetch());
+          }
+          return neverSettles();
+        },
+      );
+      const store = createTestableApiStore(request.endpoint, fetcher);
+      const key = store.getQueryKey(request.endpoint, request.params);
+      const refetch = () => {
+        void store
+          .getStoreState()
+          .triggerFetch(key, true, request)
+          .catch(() => undefined);
+      };
+      refetch();
+
+      if (operation === 'clearQueryState') store.clearQueryState(key);
+      else if (operation === 'clearAllQueryStates') store.clearAllQueryStates();
+      else refetch();
+      await flushPromises();
+
+      const expectedActiveRequests =
+        operation === 'clearAllQueryStates' ? 0 : 1;
+      expect(signals.filter((signal) => !signal.aborted)).toHaveLength(
+        expectedActiveRequests,
+      );
+      expect(store.getStoreState().queryCount).toBe(expectedActiveRequests);
+    },
+  );
 });

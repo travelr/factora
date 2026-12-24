@@ -1,3 +1,4 @@
+// src/core/store-engine.ts
 /**
  * @fileoverview Framework-independent keyed request/cache state machine.
  *
@@ -17,15 +18,26 @@ import {
   createSubscriptionManager,
   type SubscriptionManager,
 } from '@utils/subscription-registry';
+import { snapshotQueryParams } from '@utils/get-query-key';
 import { shallow } from 'zustand/shallow';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 
 import type { FactoraDependencies, FactoraLogger } from '@/types/dependencies';
 import type { ApiError, ErrorMapperContext } from '@/types/error';
-import type { ApiStoreOptions } from '@/types/store';
+import type { ApiStoreOptions, ClearAllOptions } from '@/types/store';
 // --- Internal Types and Interfaces ---
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/**
+ * Longest server-requested wait, in milliseconds, that a cycle sleeps through.
+ * A waiting cycle owns its slot, so a longer wait would keep the query loading
+ * and block remount fetches, revalidation, and GC. It settles as an error instead.
+ */
+const MAX_RETRY_WAIT_MS = 60_000;
+
+/** Creates a cancellation error for transport and cycle races. */
+const createAbortError = (message: string): Error =>
+  Object.assign(new Error(message), { name: 'AbortError' });
 
 /** Timer cleanup is best-effort and must never replace a request outcome. */
 const clearRuntimeTimeout = (
@@ -55,11 +67,13 @@ const abortRuntimeRequest = (
   }
 };
 
+/** Transport values of a query, kept apart from its cache key. */
 export interface RequestDescriptor {
   endpoint: string;
   params: Record<string, any>;
 }
 
+/** Cached result, request resources, and lifecycle timestamps of one key. */
 interface QueryState<T> {
   data: T | null;
   error: ApiError | null;
@@ -67,6 +81,8 @@ interface QueryState<T> {
   lastFetchTimestamp?: number;
   /** Timestamp of the latest success or terminal failure. Used for GC. */
   lastSettledTimestamp?: number;
+  /** Timestamp at which the last subscriber left. Used for GC. */
+  unusedSince?: number;
   /** Original request values. Cache keys are identity only and are never decoded. */
   request?: RequestDescriptor;
   /** If present, represents a shared in-flight promise for deduping concurrent fetches. */
@@ -84,6 +100,7 @@ type QueryResources = Pick<
   'abortController' | 'refetchTimerId'
 >;
 
+/** Zustand state and actions of one store. Actions are stable references. */
 export interface KeyedApiState<T> {
   queries: Record<string, QueryState<T>>;
   /** A count of active queries, used for efficient deregistration watching. */
@@ -97,7 +114,7 @@ export interface KeyedApiState<T> {
   refetchStaleQueries: () => void;
   revalidateAgedQueries: () => void;
   clearQueryState: (key: string) => void;
-  clearAllQueryStates: () => void;
+  clearAllQueryStates: (options?: ClearAllOptions) => void;
   clearStaleQueries: () => void;
   setGlobalErrorState: (message: string) => void;
   setQueryState: (
@@ -133,21 +150,31 @@ const runFetchAttempt = async <T>(
     attempt,
   });
   if (signal.aborted) {
-    // Fast-fail if the caller already aborted
-    throw new Error('Request aborted before fetch attempt');
+    // Fast-fail if the caller already aborted.
+    throw createAbortError('Request aborted before fetch attempt');
   }
   try {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const request = fetchFn(apiPathKey, params, signal);
-    const data =
-      requestTimeoutMs > 0
-        ? await Promise.race([
-            request,
-            // eslint-disable-next-line promise/avoid-new
+    let onAbort: (() => void) | undefined;
+    // eslint-disable-next-line promise/avoid-new
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(createAbortError('Request cancelled'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+
+    try {
+      const timeout =
+        requestTimeoutMs > 0
+          ? // eslint-disable-next-line promise/avoid-new
             new Promise<never>((_resolve, reject) => {
               timeoutId = runtime.setTimeout(() => {
                 reject(
-                  new Error(`Request timed out after ${requestTimeoutMs}ms`),
+                  Object.assign(
+                    new Error(`Request timed out after ${requestTimeoutMs}ms`),
+                    { name: 'TimeoutError' },
+                  ),
                 );
                 // Queue the timeout rejection before aborting the transport so
                 // an abort-aware fetcher cannot win the Promise.race.
@@ -158,26 +185,31 @@ const runFetchAttempt = async <T>(
                   'abort timed-out request',
                 );
               }, requestTimeoutMs);
-            }),
-          ]).finally(() => {
-            if (timeoutId === undefined) return;
-            clearRuntimeTimeout(
-              runtime,
-              timeoutId,
-              logger,
-              'clear request timeout',
-            );
-          })
-        : await request;
-    if (signal.aborted) {
-      // Extra guard: if aborted immediately after fetch resolves
-      throw new Error('Request aborted after fetch attempt');
+            })
+          : undefined;
+      const data = timeout
+        ? await Promise.race([request, cancelled, timeout])
+        : await Promise.race([request, cancelled]);
+      if (signal.aborted) {
+        // Extra guard: if aborted immediately after fetch resolves.
+        throw createAbortError('Request aborted after fetch attempt');
+      }
+      logger.info(`[${description}] Request succeeded.`, {
+        endpoint: apiPathKey,
+        attempt,
+      });
+      return data;
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      if (timeoutId !== undefined) {
+        clearRuntimeTimeout(
+          runtime,
+          timeoutId,
+          logger,
+          'clear request timeout',
+        );
+      }
     }
-    logger.info(`[${description}] Request succeeded.`, {
-      endpoint: apiPathKey,
-      attempt,
-    });
-    return data;
   } catch (error: unknown) {
     const context = {
       endpoint: apiPathKey,
@@ -218,6 +250,7 @@ const runFetchAttempt = async <T>(
   }
 };
 
+/** Engine parts that the React adapter and the lifecycle binding compose. */
 export interface StoreEngine<T> {
   store: StoreApi<KeyedApiState<T>>;
   subscriptions: SubscriptionManager;
@@ -306,14 +339,25 @@ export const createStoreEngine = <T>(
     MAX_TIMER_DELAY_MS,
     refetchIntervalMinutes * 60 * 1000,
   );
-  const subscriptionManager = createSubscriptionManager();
+  let clearingAll = false;
+  let clearVersion = 0;
+
+  // GC measures its grace period from the moment a query became unused. Skip
+  // missing entries: writing one would resurrect a query that was cleared while
+  // its component was still mounted.
+  const subscriptionManager = createSubscriptionManager((key) => {
+    const { queries, setQueryState } = store.getState();
+    if (!queries[key]) return;
+    setQueryState(key, (state) => ({ ...state, unusedSince: runtime.now() }));
+  });
 
   /**
    * The internal Zustand store. All concurrency-sensitive work happens here.
    * Important invariants:
    *  - setQueryState must increment `queryCount` when a new key is created.
    *  - Deletions must decrement `queryCount`.
-   *  - All resource cleanup (abort, timers) happens before deleting slices from state.
+   *  - Resources are captured first and released only after the state change,
+   *    because abort() synchronously runs listeners that may re-enter the store.
    */
   const store = createStore<KeyedApiState<T>>()((set, get) => {
     /**
@@ -343,15 +387,20 @@ export const createStoreEngine = <T>(
      * Schedules one poll for the currently active query cycle.
      *
      * The callback clears its own timer identity before checking subscribers.
-     * This matters because GC treats a stored timer as active work, and because
-     * an unmounted query must not issue one final "zombie" request.
+     * Briefly unmounted queries keep their polling cadence, but only mounted
+     * consumers can trigger a poll.
      */
     const scheduleNextPoll = (
       key: string,
+      minimumDelay = 0,
     ): ReturnType<typeof setTimeout> | undefined => {
       if (refetchIntervalMs <= 0 || !subscriptionManager.hasSubscribers(key)) {
         return undefined;
       }
+      const delay = Math.min(
+        MAX_TIMER_DELAY_MS,
+        Math.max(refetchIntervalMs, Math.max(0, minimumDelay)),
+      );
       try {
         let timerId: ReturnType<typeof setTimeout>;
         timerId = runtime.setTimeout(() => {
@@ -368,7 +417,7 @@ export const createStoreEngine = <T>(
           } catch (error) {
             runtime.reportInternalError('run scheduled poll', error, logger);
           }
-        }, refetchIntervalMs);
+        }, delay);
         return timerId;
       } catch (error) {
         runtime.reportInternalError('schedule poll', error, logger);
@@ -393,13 +442,20 @@ export const createStoreEngine = <T>(
       key: string,
       controller: AbortController,
       inFlightToken: symbol,
+      request: RequestDescriptor,
     ): Promise<void> => {
       const { setQueryState } = get();
-      const request = get().queries[key]?.request;
-      if (!request) return;
       const { endpoint: currentApiPathKey, params: runtimeParams } = request;
+      let minimumPollDelay = 0;
 
       try {
+        if (
+          controller.signal.aborted ||
+          get().queries[key]?.inFlightToken !== inFlightToken
+        ) {
+          throw createAbortError('Request cancelled');
+        }
+
         for (let attempt = 1; attempt <= retryAttempts; attempt++) {
           if (controller.signal.aborted) {
             logger.warn(
@@ -409,7 +465,7 @@ export const createStoreEngine = <T>(
                 attempt,
               },
             );
-            throw new Error('Request cycle aborted');
+            throw createAbortError('Request cycle aborted');
           }
 
           try {
@@ -436,7 +492,9 @@ export const createStoreEngine = <T>(
                 errorMapper,
                 logger,
                 currentApiPathKey,
-                runtimeParams,
+                // Deep-copy per attempt: a fetcher that edits nested params
+                // would otherwise corrupt every retry, poll, and refetch.
+                snapshotQueryParams(runtimeParams),
                 attemptController,
                 attempt,
                 description,
@@ -469,12 +527,20 @@ export const createStoreEngine = <T>(
                 refetchTimerId: undefined,
               };
             });
+            minimumPollDelay = 0;
             return;
           } catch (error) {
             const apiError = error as ApiError;
+            // Custom error mappers are runtime inputs, so validate their delay
+            // even though ApiError's TypeScript shape declares a number.
+            const serverDelay = Number.isFinite(apiError.retryAfter)
+              ? (apiError.retryAfter as number)
+              : undefined;
+            minimumPollDelay = serverDelay ?? 0;
             let retryAllowed = false;
             if (
               !apiError.isAbort &&
+              (serverDelay ?? 0) <= MAX_RETRY_WAIT_MS &&
               !controller.signal.aborted &&
               attempt < retryAttempts
             ) {
@@ -489,9 +555,12 @@ export const createStoreEngine = <T>(
               }
             }
 
-            // Abort errors describe deliberate cancellation and must not replace
-            // the visible error/data belonging to the newer request cycle.
-            if (!apiError.isAbort) {
+            // A superseded or cleared cycle settles silently. A cycle that still
+            // owns its slot must surface even self-cancellation, or the query
+            // would look empty and never become eligible for GC.
+            const ownsSlot =
+              get().queries[key]?.inFlightToken === inFlightToken;
+            if (ownsSlot) {
               if (!retryAllowed) {
                 // Log only when this cycle will not continue, avoiding noise
                 // for failures that are followed by a retry delay.
@@ -521,11 +590,7 @@ export const createStoreEngine = <T>(
             try {
               const baseDelay = retryDelay * Math.pow(2, attempt - 1);
               // Prioritize server-provided retry-after header over exponential backoff.
-              // Custom error mappers are runtime inputs, so validate their delay
-              // even though ApiError's TypeScript shape declares a number.
-              const requestedDelay = Number.isFinite(apiError.retryAfter)
-                ? (apiError.retryAfter as number)
-                : baseDelay;
+              const requestedDelay = serverDelay ?? baseDelay;
               const delay = Math.min(
                 MAX_TIMER_DELAY_MS,
                 Math.max(0, requestedDelay),
@@ -543,7 +608,7 @@ export const createStoreEngine = <T>(
                     'clear retry delay',
                   );
                   controller.signal.removeEventListener('abort', onAbort);
-                  reject(new Error('Retry delay aborted'));
+                  reject(createAbortError('Retry delay aborted'));
                 };
                 const timerId = runtime.setTimeout(() => {
                   controller.signal.removeEventListener('abort', onAbort);
@@ -573,7 +638,7 @@ export const createStoreEngine = <T>(
       } finally {
         const currentQueryState = get().queries[key];
         if (currentQueryState?.inFlightToken === inFlightToken) {
-          const refetchTimerId = scheduleNextPoll(key);
+          const refetchTimerId = scheduleNextPoll(key, minimumPollDelay);
           setQueryState(key, (state) => ({
             ...state,
             inFlightPromise: undefined,
@@ -583,6 +648,31 @@ export const createStoreEngine = <T>(
           }));
         }
       }
+    };
+
+    /**
+     * Force-fetches successful, idle entries older than `maxAgeMs`. A
+     * non-positive age disables the action.
+     *
+     * Unobserved entries are skipped: refreshing them would send requests nobody
+     * sees and renew their settled timestamp, so GC could never evict them.
+     */
+    const refetchOlderThan = (maxAgeMs: number): void => {
+      if (maxAgeMs <= 0) return;
+      const { queries, triggerFetch } = get();
+      const now = runtime.now();
+      Object.entries(queries).forEach(([key, queryState]) => {
+        if (
+          queryState.inFlightPromise ||
+          queryState.lastFetchTimestamp === undefined ||
+          queryState.error ||
+          !subscriptionManager.hasSubscribers(key)
+        )
+          return;
+        if (now - queryState.lastFetchTimestamp > maxAgeMs) {
+          void triggerFetch(key, true).catch(noop);
+        }
+      });
     };
 
     return {
@@ -639,24 +729,17 @@ export const createStoreEngine = <T>(
         forceFetch = false,
         request,
       ): Promise<void> => {
+        if (clearingAll || runtime.isClearingAll()) {
+          return Promise.reject(createAbortError('Store is being cleared'));
+        }
         const { setQueryState } = get();
-        let queryState = get().queries[key];
+        const queryState = get().queries[key];
 
-        // On a forced refetch, abort any existing request for the same key.
-        if (forceFetch && queryState?.abortController) {
-          abortRuntimeRequest(
-            runtime,
-            queryState.abortController,
-            logger,
-            'abort superseded request',
-          );
-        } else if (queryState?.inFlightPromise) {
+        if (!forceFetch && queryState?.inFlightPromise) {
           // Deduplicate: if a request is already in progress, return its promise.
           return queryState.inFlightPromise;
         }
 
-        // Re-read after potential abort to get current state.
-        queryState = get().queries[key];
         const now = runtime.now();
 
         // Cache hit: data is fresh, avoid network request.
@@ -669,14 +752,9 @@ export const createStoreEngine = <T>(
         ) {
           if (refetchIntervalMs > 0) {
             setQueryState(key, (s) => {
-              if (s.refetchTimerId !== undefined) {
-                clearRuntimeTimeout(
-                  runtime,
-                  s.refetchTimerId,
-                  logger,
-                  'clear scheduled poll',
-                );
-              }
+              // Keep a pending poll. Restarting it on every cache-hit mount
+              // would postpone polling for consumers already mounted.
+              if (s.refetchTimerId !== undefined) return s;
               return {
                 ...s,
                 refetchTimerId: scheduleNextPoll(key),
@@ -705,7 +783,7 @@ export const createStoreEngine = <T>(
         }
 
         // Create one controller and token for the entire retry cycle. A forced
-        // refetch aborts this controller before atomically claiming a new slot.
+        // refetch aborts the previous controller once the new slot is claimed.
         const controller = new AbortController();
         const {
           promise: fetchPromise,
@@ -730,7 +808,23 @@ export const createStoreEngine = <T>(
           request: requestDescriptor,
         }));
 
-        void executeFetchCycle(key, controller, inFlightToken)
+        // 2. Abort the superseded request only now that its replacement owns the
+        //    slot: abort listeners run synchronously and may call triggerFetch.
+        if (queryState?.abortController) {
+          abortRuntimeRequest(
+            runtime,
+            queryState.abortController,
+            logger,
+            'abort superseded request',
+          );
+        }
+
+        void executeFetchCycle(
+          key,
+          controller,
+          inFlightToken,
+          requestDescriptor,
+        )
           .then(deferredResolve, deferredReject)
           .catch((unexpectedError) => {
             runtime.reportInternalError(
@@ -744,76 +838,78 @@ export const createStoreEngine = <T>(
       },
 
       /**
-       * Finds and refetches entries whose cached data has gone stale (by cacheTTL).
-       * Note: this is separate from GC. GC evicts entirely unused data; refetchStaleQueries
-       * proactively refreshes stale entries.
+       * Refetches observed entries older than `cacheTTL`. A disabled cache has no
+       * notion of staleness, so this is then a no-op.
        */
-      refetchStaleQueries: () => {
-        if (cacheTTL <= 0) return;
-        const { queries, triggerFetch } = get();
-        const now = runtime.now();
-        Object.entries(queries).forEach(([key, queryState]) => {
-          if (
-            queryState.inFlightPromise ||
-            queryState.lastFetchTimestamp === undefined ||
-            queryState.error
-          )
-            return;
-          if (now - queryState.lastFetchTimestamp > cacheTTL) {
-            void triggerFetch(key, true).catch(noop);
-          }
-        });
-      },
+      refetchStaleQueries: () => refetchOlderThan(cacheTTL),
 
-      /** Revalidates successful cached queries that exceed the configured age. */
-      revalidateAgedQueries: () => {
-        if (revalidateAfterMs <= 0) return;
-        const { queries, triggerFetch } = get();
-        const now = runtime.now();
-        Object.entries(queries).forEach(([key, queryState]) => {
-          if (
-            queryState.inFlightPromise ||
-            queryState.lastFetchTimestamp === undefined ||
-            queryState.error
-          )
-            return;
-          if (now - queryState.lastFetchTimestamp > revalidateAfterMs) {
-            void triggerFetch(key, true).catch(noop);
-          }
-        });
-      },
+      /** Revalidates observed entries older than `revalidateAfterMs`, if enabled. */
+      revalidateAgedQueries: () => refetchOlderThan(revalidateAfterMs),
 
       /**
        * clearQueryState: Explicit clearance of a single query key.
-       * Important: we capture and clean up resources (abort controller, timer) *before*
-       * mutating/deleting the state slice to avoid orphaned resources.
+       * Important: resources are captured before removal and released after it, so a
+       * re-entrant refetch from an abort listener owns a fresh, untouched slot.
        */
       clearQueryState: (key: string) => {
         const queryToClear = get().queries[key];
-        cleanupResources(queryToClear);
 
         // STATE REMOVAL (ATOMIC)
         // Remove query from state regardless of cleanup errors. Resource issues should
         // never prevent state removal - this is the key guarantee our test verifies.
-        set((s) => {
-          if (!s.queries[key]) return s; // already cleared
-          const newQueries = { ...s.queries };
-          delete newQueries[key];
-          return { queries: newQueries, queryCount: s.queryCount - 1 };
-        });
+        try {
+          set((s) => {
+            if (!s.queries[key]) return s; // already cleared
+            const newQueries = { ...s.queries };
+            delete newQueries[key];
+            return { queries: newQueries, queryCount: s.queryCount - 1 };
+          });
+        } finally {
+          cleanupResources(queryToClear);
+        }
       },
 
       /**
        * clearAllQueryStates: Global clear (logout/workspace switch).
-       * Always cleans all resources first, then wipes the store in one atomic set.
+       * Wipes the store in one atomic set, then releases the captured resources.
+       * With `refetchActive`, mounted queries reload and resume polling. Only
+       * entries present before the clear are known, so a mounted query that was
+       * already cleared stays idle.
        */
-      clearAllQueryStates: () => {
-        const queries = Object.values(get().queries);
-        try {
-          queries.forEach(cleanupResources);
-        } finally {
-          set({ queries: {}, queryCount: 0, globalError: null });
+      clearAllQueryStates: (clearOptions) => {
+        // A nested clear without reload invalidates the outer store's reload.
+        if (clearingAll) {
+          if (clearOptions?.refetchActive !== true) clearVersion += 1;
+          return;
         }
+        const version = ++clearVersion;
+        const globalVersion = runtime.getClearVersion();
+        const cleared = get().queries;
+        clearingAll = true;
+        try {
+          try {
+            set({ queries: {}, queryCount: 0, globalError: null });
+          } finally {
+            Object.values(cleared).forEach(cleanupResources);
+          }
+        } finally {
+          clearingAll = false;
+        }
+
+        // Strict comparison: event handlers may pass an event object here.
+        if (clearOptions?.refetchActive !== true) return;
+        runtime.runAfterGlobalClear(() => {
+          for (const [key, { request }] of Object.entries(cleared)) {
+            // Stop a pending reload even if one of its fetchers clears again.
+            if (
+              version !== clearVersion ||
+              globalVersion !== runtime.getClearVersion()
+            )
+              break;
+            if (!subscriptionManager.hasSubscribers(key)) continue;
+            void get().triggerFetch(key, false, request).catch(noop);
+          }
+        });
       },
 
       /**
@@ -844,58 +940,64 @@ export const createStoreEngine = <T>(
           refetchTimerId?: ReturnType<typeof setTimeout>;
         }> = [];
 
-        set((s) => {
-          const newQueries = { ...s.queries };
-          let changed = false;
-          let queriesDeleted = 0;
+        try {
+          set((s) => {
+            const newQueries = { ...s.queries };
+            let changed = false;
+            let queriesDeleted = 0;
 
-          Object.keys(newQueries).forEach((key) => {
-            const candidate = newQueries[key];
+            Object.keys(newQueries).forEach((key) => {
+              const candidate = newQueries[key];
 
-            // Compute conditions for skipping eviction — any of these means the entry is "active".
-            const hasSubscribers = subscriptionManager.hasSubscribers(key);
-            const isInFlight = !!candidate.inFlightPromise; // active network work
-            const hasTimer = candidate.refetchTimerId !== undefined; // actively polling
-            const ageBase =
-              candidate.lastSettledTimestamp ?? candidate.lastFetchTimestamp;
-            const isStale =
-              ageBase !== undefined && sweptAt - ageBase > gcGracePeriod;
+              // Compute conditions for skipping eviction — any of these means the entry is "active".
+              const hasSubscribers = subscriptionManager.hasSubscribers(key);
+              const isInFlight = !!candidate.inFlightPromise; // active network work
+              // Without the unsubscribe time, a page open for longer than the grace
+              // period would lose its data on the first sweep after unmount.
+              const settledAt =
+                candidate.lastSettledTimestamp ?? candidate.lastFetchTimestamp;
+              const isStale =
+                settledAt !== undefined &&
+                sweptAt - Math.max(settledAt, candidate.unusedSince ?? 0) >
+                  gcGracePeriod;
 
-            // Skip eviction if entry is active, polling, or not stale yet.
-            if (hasSubscribers || isInFlight || hasTimer || !isStale) {
-              if (logger.getLevel() <= logger.levels.DEBUG) {
-                logger.debug('[GC] Skipped query eviction.', {
-                  hasSubscribers,
-                  isInFlight,
-                  hasTimer,
-                  isStale,
-                });
+              // Pending polls do not keep unused entries alive. Their timers
+              // are released with the other captured resources on eviction.
+              if (hasSubscribers || isInFlight || !isStale) {
+                if (logger.getLevel() <= logger.levels.DEBUG) {
+                  logger.debug('[GC] Skipped query eviction.', {
+                    hasSubscribers,
+                    isInFlight,
+                    isStale,
+                  });
+                }
+                return;
               }
-              return;
-            }
 
-            // Candidate is safe to remove from state: capture its external resources for cleanup.
-            cleanupJobs.push({
-              abortController: candidate.abortController,
-              refetchTimerId: candidate.refetchTimerId,
+              // Candidate is safe to remove from state: capture its external resources for cleanup.
+              cleanupJobs.push({
+                abortController: candidate.abortController,
+                refetchTimerId: candidate.refetchTimerId,
+              });
+
+              // Delete from the draft state (we'll perform cleanup after set returns).
+              delete newQueries[key];
+              changed = true;
+              queriesDeleted++;
             });
 
-            // Delete from the draft state (we'll perform cleanup after set returns).
-            delete newQueries[key];
-            changed = true;
-            queriesDeleted++;
+            if (!changed) return s;
+            return {
+              queries: newQueries,
+              queryCount: s.queryCount - queriesDeleted,
+            };
           });
-
-          if (!changed) return s;
-          return {
-            queries: newQueries,
-            queryCount: s.queryCount - queriesDeleted,
-          };
-        });
-
-        // Perform cleanup OUTSIDE the atomic state update to avoid reentrancy.
-        for (const job of cleanupJobs) {
-          cleanupResources(job);
+        } finally {
+          // Perform cleanup OUTSIDE the atomic state update to avoid reentrancy,
+          // even when a subscriber throws while Zustand notifies it.
+          for (const job of cleanupJobs) {
+            cleanupResources(job);
+          }
         }
       },
 

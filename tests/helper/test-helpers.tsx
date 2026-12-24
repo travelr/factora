@@ -128,6 +128,13 @@ export function createTestableApiStore<T>(
   };
 }
 
+/** Clicks the refetch button of the only mounted `DataConsumer` and settles it. */
+export const clickRefetch = (): Promise<void> =>
+  act(async () => {
+    screen.getByTestId('refetch-button').click();
+    await flushPromises();
+  });
+
 type SetupApiTestResult<T> = ReturnType<typeof createTestableApiStore<T>> & {
   mockFetch: Mock<(...args: any[]) => Promise<any>>;
   key: string;

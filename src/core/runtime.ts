@@ -1,23 +1,29 @@
+// src/core/runtime.ts
 /**
  * @fileoverview Internal runtime boundary for store registration, global actions,
- * garbage-collector scheduling, and diagnostic reporting.
+ * garbage-collector scheduling, global-clear transaction guards, and diagnostic
+ * reporting.
  */
 import type { FactoraLogger } from '@/types/dependencies';
+import type { ClearAllOptions } from '@/types/store';
 
 import { noop, noopLogger } from '../utils/noop-logger';
 
+/** Actions a registered store exposes to process-wide coordination. */
 export interface StoreHandle {
-  clearAllQueryStates: () => void;
+  clearAllQueryStates: (options?: ClearAllOptions) => void;
   clearStaleQueries: () => void;
   refetchStaleQueries: () => void;
   revalidateAgedQueries: () => void;
 }
 
+/** Interval functions of the garbage collector, injectable for tests. */
 export interface RuntimeScheduler {
   setInterval: typeof setInterval;
   clearInterval: typeof clearInterval;
 }
 
+/** Running collector with the scheduler that must also stop it. */
 interface ActiveGarbageCollector {
   id: ReturnType<typeof setInterval>;
   scheduler: RuntimeScheduler;
@@ -35,9 +41,15 @@ interface ActiveGarbageCollector {
 export class RuntimeServices {
   private readonly stores = new Set<StoreHandle>();
 
+  private pendingReloads?: Array<() => void>;
+
   private logger: FactoraLogger = noopLogger;
 
   private activeGarbageCollector?: ActiveGarbageCollector;
+
+  private clearingAll = false;
+
+  private clearVersion = 0;
 
   now(): number {
     return Date.now();
@@ -52,6 +64,27 @@ export class RuntimeServices {
 
   clearTimeout(id: ReturnType<typeof setTimeout>): void {
     globalThis.clearTimeout(id);
+  }
+
+  /** Reports whether a process-wide clear is currently mutating stores. */
+  isClearingAll(): boolean {
+    return this.clearingAll;
+  }
+
+  getClearVersion(): number {
+    return this.clearVersion;
+  }
+
+  /**
+   * Runs an action after the active global clear, or immediately when idle.
+   * Queuing keeps `refetchActive` work outside the clear transaction.
+   */
+  runAfterGlobalClear(action: () => void): void {
+    if (this.clearingAll) {
+      this.pendingReloads?.push(action);
+      return;
+    }
+    action();
   }
 
   registerStore(handle: StoreHandle): () => void {
@@ -79,14 +112,37 @@ export class RuntimeServices {
     );
   }
 
-  clearAllQueryStates(): void {
+  clearAllQueryStates(options?: ClearAllOptions): void {
+    // A nested logout cancels reloads without re-entering store cleanup.
+    if (this.clearingAll) {
+      if (options?.refetchActive !== true) this.pendingReloads = undefined;
+      return;
+    }
+    const version = ++this.clearVersion;
     if (this.stores.size === 0) return;
-    this.logger.info(
-      `[API Registry] Clearing all data from ${this.stores.size} store(s).`,
-    );
-    this.forEachStore('clear query state', (store) =>
-      store.clearAllQueryStates(),
-    );
+    this.clearingAll = true;
+    this.pendingReloads = options?.refetchActive === true ? [] : undefined;
+    try {
+      this.logger.info(
+        `[API Registry] Clearing all data from ${this.stores.size} store(s).`,
+      );
+      this.forEachStore('clear query state', (store) =>
+        store.clearAllQueryStates(options),
+      );
+    } finally {
+      this.clearingAll = false;
+      const queuedActions = this.pendingReloads ?? [];
+      this.pendingReloads = undefined;
+      for (const action of queuedActions) {
+        // A reload may synchronously trigger another clear, including logout.
+        if (version !== this.clearVersion) break;
+        try {
+          action();
+        } catch (error) {
+          this.reportInternalError('run post-clear action', error);
+        }
+      }
+    }
   }
 
   sweepStaleQueries(logger: FactoraLogger = this.logger): void {
@@ -168,6 +224,7 @@ export class RuntimeServices {
   }
 }
 
+/** Completes a partial handle with no-ops. */
 export const createPartialStoreHandle = (
   partial: Partial<StoreHandle>,
 ): StoreHandle => ({
@@ -177,4 +234,5 @@ export const createPartialStoreHandle = (
   revalidateAgedQueries: partial.revalidateAgedQueries ?? noop,
 });
 
+/** Process-wide runtime behind the public global functions. */
 export const defaultRuntime: RuntimeServices = new RuntimeServices();

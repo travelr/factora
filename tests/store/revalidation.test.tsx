@@ -221,4 +221,29 @@ describe('aged-query revalidation', () => {
       );
     },
   );
+
+  test.each(['refetchStaleQueries', 'revalidateAgedQueries'] as const)(
+    'Verifies %s skips unobserved queries and lets GC evict them',
+    async (refresh) => {
+      const fetcher = vi.fn().mockResolvedValue({ ok: true });
+      const store = createTestableApiStore('/api/unobserved', fetcher, {
+        cacheTTL: 100,
+        gcGracePeriod: 200,
+        revalidateAfterMs: 100,
+      });
+      render(<DataConsumer useApiQuery={store.useApiQuery} />);
+      await act(flushPromises);
+      cleanup();
+
+      for (let i = 0; i < 2; i++) {
+        await advanceTimersWithFlush(150);
+        store[refresh]();
+        await flushPromises();
+        store.clearStaleQueries();
+      }
+
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(store.getStoreState().queryCount).toBe(0);
+    },
+  );
 });

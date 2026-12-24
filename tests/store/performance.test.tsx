@@ -4,14 +4,14 @@ import * as QueryKeyUtils from '@utils/get-query-key';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { flushPromises } from '@test-helper/async-helpers'; // Import flushPromises
 
-const spyGetQueryKey = vi.spyOn(QueryKeyUtils, 'getQueryKey');
+const spyPrepareQuery = vi.spyOn(QueryKeyUtils, 'prepareQuery');
 
 describe('API Store Performance', () => {
   afterEach(() => {
     vi.clearAllMocks();
   });
 
-  test('Verifies getQueryKey is Memoized and NOT called on every render with stable params', async () => {
+  test('Verifies query preparation is memoized across renders with stable params', async () => {
     const { useApiQuery } = createTestableApiStore('/api/perf-test', vi.fn());
     const stableParams = { id: 1, filter: 'active' };
 
@@ -23,7 +23,7 @@ describe('API Store Performance', () => {
     const { rerender } = render(<Wrapper p={stableParams} />);
 
     // Capture initial count (Includes Strict Mode double-invocation)
-    const initialCallCount = spyGetQueryKey.mock.calls.length;
+    const initialCallCount = spyPrepareQuery.mock.calls.length;
     expect(initialCallCount).toBeGreaterThan(0);
 
     // Re-renders: Wrap in act + flush to silence warnings
@@ -37,7 +37,7 @@ describe('API Store Performance', () => {
     await act(flushPromises);
 
     // Assert: Count should not have increased beyond the initial mount
-    expect(spyGetQueryKey).toHaveBeenCalledTimes(initialCallCount);
+    expect(spyPrepareQuery).toHaveBeenCalledTimes(initialCallCount);
   });
 
   test('Verifies that a high-cardinality cache is cleared atomically', async () => {

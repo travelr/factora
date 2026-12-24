@@ -1,3 +1,4 @@
+// src/pure.ts
 /**
  * @fileoverview The PURE public entry point for the Factora library.
  * Use this if you want to provide your own dependencies instead of the defaults.
@@ -21,7 +22,11 @@ export type {
   FactoraLogger,
 } from '@/types/dependencies';
 export type { ApiError, ErrorMapperContext } from '@/types/error';
-export type { ApiStoreOptions, RetryDecider } from '@/types/store';
+export type {
+  ApiStoreOptions,
+  ClearAllOptions,
+  RetryDecider,
+} from '@/types/store';
 export type { AxiosErrorMapperOptions } from '@adapter/axios';
 export type { UseApiQueryHook } from '@core/api-store-factory';
 export type { GcOptions } from '@core/api-store-gc';

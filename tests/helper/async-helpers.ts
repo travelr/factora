@@ -18,6 +18,9 @@ export const flushPromises = async (): Promise<void> => {
   await Promise.resolve(); // A second flush handles promises queued by other promises.
 };
 
+/** A promise that stays pending, for transports or renders that never finish. */
+export const neverSettles = (): Promise<never> => new Promise(() => undefined);
+
 /**
  * Canonical helper for advancing time in tests, combining the async-friendly
  * timer advance with a promise flush.

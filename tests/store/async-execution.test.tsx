@@ -1,4 +1,5 @@
-import { act, render, screen } from '@testing-library/react';
+import { axiosErrorMapper } from '@adapter/axios';
+import { act, render, screen, cleanup } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
 
 import { DataConsumer } from '@test-helper/test-components';
@@ -7,6 +8,7 @@ import { RuntimeServices } from '@core/runtime';
 import {
   advanceTimersWithFlush,
   flushPromises,
+  neverSettles,
 } from '@test-helper/async-helpers';
 
 describe('asynchronous request execution', () => {
@@ -69,6 +71,70 @@ describe('asynchronous request execution', () => {
       expect.any(Error),
       expect.any(Object),
     );
+  });
+
+  test('Verifies clear cleanup runs when a state subscriber throws', async () => {
+    let requestSignal: AbortSignal | undefined;
+    const fetcher = vi.fn(
+      (
+        _endpoint: string,
+        _params: Record<string, any>,
+        signal?: AbortSignal,
+      ) => {
+        requestSignal = signal;
+        return neverSettles();
+      },
+    );
+    const { useApiQuery, getInternalStore, clearAllQueryStates } =
+      createTestableApiStore(
+        '/api/subscriber-cleanup',
+        fetcher,
+        {},
+        {
+          exposeInternal: true,
+        },
+      );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    const unsubscribe = getInternalStore().subscribe(() => {
+      throw new Error('Subscriber failure');
+    });
+    expect(() => clearAllQueryStates()).toThrow('Subscriber failure');
+    expect(requestSignal?.aborted).toBe(true);
+    unsubscribe();
+  });
+
+  test('Verifies single-query clear cleanup runs when a state subscriber throws', async () => {
+    let requestSignal: AbortSignal | undefined;
+    const fetcher = vi.fn(
+      (
+        _endpoint: string,
+        _params: Record<string, any>,
+        signal?: AbortSignal,
+      ) => {
+        requestSignal = signal;
+        return neverSettles();
+      },
+    );
+    const { useApiQuery, getInternalStore, clearQueryState, getQueryKey } =
+      createTestableApiStore(
+        '/api/single-subscriber-cleanup',
+        fetcher,
+        {},
+        { exposeInternal: true },
+      );
+    const key = getQueryKey('/api/single-subscriber-cleanup', {});
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    const unsubscribe = getInternalStore().subscribe(() => {
+      throw new Error('Subscriber failure');
+    });
+    expect(() => clearQueryState(key)).toThrow('Subscriber failure');
+    expect(requestSignal?.aborted).toBe(true);
+    expect(getInternalStore().getState().queries[key]).toBeUndefined();
+    unsubscribe();
   });
 
   test('Verifies that polling continues after a terminal poll failure', async () => {
@@ -353,5 +419,42 @@ describe('asynchronous request execution', () => {
 
     expect(store.getState().queries[key].inFlightPromise).toBeUndefined();
     expect(store.getState().queries[key].abortController).toBeUndefined();
+  });
+
+  test('Verifies a self-cancelled request surfaces an error and is collectable', async () => {
+    const cancelled = {
+      isAxiosError: true,
+      name: 'AbortError',
+      message: 'canceled',
+    };
+    const { useApiQuery, clearStaleQueries, getStoreState } =
+      createTestableApiStore(
+        '/api/self-cancel',
+        vi.fn().mockRejectedValue(cancelled),
+        { gcGracePeriod: 50 },
+        { dependencyOverrides: { errorMapper: axiosErrorMapper } },
+      );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+    expect(screen.getByTestId('error')).toHaveTextContent('Request aborted');
+
+    cleanup();
+    await advanceTimersWithFlush(51);
+    clearStaleQueries();
+    expect(getStoreState().queryCount).toBe(0);
+  });
+
+  test('Verifies engine timeouts are retried by the default Axios mapper', async () => {
+    const fetcher = vi.fn(neverSettles);
+    const { useApiQuery } = createTestableApiStore(
+      '/api/default-timeout',
+      fetcher,
+      { requestTimeoutMs: 100, retryAttempts: 3, retryDelay: 10 },
+      { dependencyOverrides: { errorMapper: axiosErrorMapper } },
+    );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await advanceTimersWithFlush(1_000);
+
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 });

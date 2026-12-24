@@ -496,4 +496,42 @@ describe('API store core functionality', () => {
       expect(mockFetch).toHaveBeenCalledTimes(2);
     },
   );
+
+  test('Verifies cache-hit mounts do not postpone an existing poll', async () => {
+    const fetcher = vi.fn().mockResolvedValue({ ok: true });
+    const { useApiQuery } = createTestableApiStore('/api/poll', fetcher, {
+      refetchIntervalMinutes: 1,
+    });
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    await advanceTimersWithFlush(30_000);
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await advanceTimersWithFlush(30_000);
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  test('Verifies repeated sole-consumer remounts preserve polling cadence', async () => {
+    const fetcher = vi.fn().mockResolvedValue({ ok: true });
+    const { useApiQuery } = createTestableApiStore(
+      '/api/poll-remount',
+      fetcher,
+      {
+        cacheTTL: 60 * 60 * 1000,
+        refetchIntervalMinutes: 1,
+      },
+    );
+    let view = render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    for (let i = 0; i < 3; i += 1) {
+      await advanceTimersWithFlush(40_000);
+      view.unmount();
+      view = render(<DataConsumer useApiQuery={useApiQuery} />);
+      await act(flushPromises);
+    }
+
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
 });

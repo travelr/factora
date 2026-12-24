@@ -1,3 +1,4 @@
+import { axiosErrorMapper } from '@adapter/axios';
 import { DataConsumer } from '@test-helper/test-components';
 import {
   _test_clearGcRegistry,
@@ -75,6 +76,27 @@ describe('API store error handling and retries', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('loading').textContent).toBe('false');
     expect(screen.getByTestId('error').textContent).toContain('Not Found');
+  });
+
+  test('Verifies a native abort stays terminal with a custom retry policy', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockRejectedValue(new DOMException('Request aborted', 'AbortError'));
+    const shouldRetry = vi.fn(() => true);
+    const { useApiQuery, getStoreState, getQueryKey } = createTestableApiStore(
+      '/api/native-abort',
+      mockFetch,
+      { retryAttempts: 3, shouldRetry },
+      { dependencyOverrides: { errorMapper: axiosErrorMapper } },
+    );
+
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    const key = getQueryKey('/api/native-abort', {});
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(shouldRetry).not.toHaveBeenCalled();
+    expect(getStoreState().queries[key]?.error?.isAbort).toBe(true);
   });
 
   /**
@@ -178,5 +200,106 @@ describe('API store error handling and retries', () => {
     expect(screen.getByTestId('error')).toHaveTextContent(
       'Synchronous validation error',
     );
+  });
+
+  test('Verifies a fetcher mutating nested params cannot corrupt its retry', async () => {
+    const received: unknown[] = [];
+    const fetcher = vi.fn(async (_endpoint, params) => {
+      received.push({
+        filter: { ...params.filter },
+        date: new Date(params.date),
+      });
+      params.filter.accountId = 99;
+      params.date.setUTCDate(15);
+      if (received.length === 1) {
+        throw Object.assign(new Error('retry'), { retryable: true });
+      }
+      return { ok: true };
+    });
+    const { useApiQuery } = createTestableApiStore('/api/mutate', fetcher, {
+      retryDelay: 0,
+    });
+    render(
+      <DataConsumer
+        useApiQuery={useApiQuery}
+        params={{
+          filter: { accountId: 7 },
+          date: new Date('2024-01-01T00:00:00.000Z'),
+        }}
+      />,
+    );
+    await advanceTimersWithFlush(1);
+
+    expect(received).toEqual([
+      {
+        filter: { accountId: 7 },
+        date: new Date('2024-01-01T00:00:00.000Z'),
+      },
+      {
+        filter: { accountId: 7 },
+        date: new Date('2024-01-01T00:00:00.000Z'),
+      },
+    ]);
+  });
+
+  test.each([
+    { retryAfter: '60', loading: 'true' },
+    { retryAfter: '61', loading: 'false' },
+  ])(
+    'Verifies Retry-After of $retryAfter seconds leaves loading=$loading',
+    async ({ retryAfter, loading }) => {
+      const { useApiQuery } = createTestableApiStore(
+        '/api/retry-after',
+        vi.fn().mockRejectedValue({
+          isAxiosError: true,
+          message: 'unavailable',
+          response: { status: 503, headers: { 'retry-after': retryAfter } },
+        }),
+        {},
+        { dependencyOverrides: { errorMapper: axiosErrorMapper } },
+      );
+      render(<DataConsumer useApiQuery={useApiQuery} />);
+      await act(flushPromises);
+
+      expect(screen.getByTestId('loading')).toHaveTextContent(loading);
+      expect(screen.getByTestId('error')).toHaveTextContent('unavailable');
+    },
+  );
+
+  test('Verifies polling respects a terminal long Retry-After delay', async () => {
+    const fetcher = vi
+      .fn()
+      .mockRejectedValueOnce(createRetryableError('rate limited', 120_000))
+      .mockResolvedValueOnce({ ok: true });
+    const { useApiQuery } = createTestableApiStore(
+      '/api/poll-retry-after',
+      fetcher,
+      {
+        retryAttempts: 1,
+        refetchIntervalMinutes: 0.5,
+      },
+    );
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await act(flushPromises);
+
+    await advanceTimersWithFlush(30_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    await advanceTimersWithFlush(90_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  test('Verifies an infinite retry-after falls back to exponential backoff', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockRejectedValueOnce(createRetryableError('Error', Infinity))
+      .mockResolvedValueOnce({ ok: true });
+    const { useApiQuery } = createTestableApiStore('/api/infinite', mockFetch, {
+      retryDelay: 25,
+    });
+    render(<DataConsumer useApiQuery={useApiQuery} />);
+    await advanceTimersWithFlush(25);
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
