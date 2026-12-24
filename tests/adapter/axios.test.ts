@@ -30,6 +30,17 @@ describe('axiosErrorMapper', () => {
       expect(parsed.errorCode).toBe('ERR_CANCELED');
     });
 
+    test('Verifies a native AbortError is terminal before custom retry policy', () => {
+      const parsed = axiosErrorMapper(
+        new DOMException('Request aborted', 'AbortError'),
+        baseContext,
+      );
+
+      expect(parsed.isAbort).toBe(true);
+      expect(parsed.retryable).toBe(false);
+      expect(parsed.originalError).toBeInstanceOf(DOMException);
+    });
+
     test('Verifies a timeout error is marked as retryable', () => {
       const timeoutError: Partial<AxiosError> = {
         isAxiosError: true,
@@ -209,6 +220,14 @@ describe('axiosErrorMapper', () => {
       expect(parsed.message).toContain('Something broke');
       expect(parsed.retryable).toBe(false);
       expect(parsed.originalError).toBe(thrown);
+    });
+
+    test('Verifies a TimeoutError raised by the engine is retryable', () => {
+      const thrown = Object.assign(new Error('timed out'), {
+        name: 'TimeoutError',
+      });
+
+      expect(axiosErrorMapper(thrown, baseContext).retryable).toBe(true);
     });
 
     test('Verifies a plain string thrown as an error is handled', () => {
